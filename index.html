@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Live GPS Tracker Demo</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { background: #0f172a; color: #f8fafc; height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
+    #map { flex: 1; width: 100%; min-height: 48%; }
+    .panel { background: #1e293b; padding: 12px 14px; border-top: 1px solid #334155; display: flex; flex-direction: column; gap: 10px; }
+    .top-bar { display: flex; justify-content: space-between; align-items: center; }
+    .badge { padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; letter-spacing: 0.4px; }
+    .badge-idle { background: #334155; color: #cbd5e1; }
+    .badge-moving { background: #16a34a; color: #ffffff; }
+    .badge-stopped { background: #d97706; color: #ffffff; }
+    .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .card { background: #0f172a; padding: 8px; border-radius: 8px; border: 1px solid #334155; }
+    .label { font-size: 10px; color: #94a3b8; text-transform: uppercase; }
+    .val { font-size: 14px; font-weight: 700; margin-top: 2px; color: #f1f5f9; }
+    .sub { font-size: 11px; color: #38bdf8; }
+    .controls { display: flex; gap: 8px; }
+    button { flex: 1; padding: 11px 8px; border: none; border-radius: 8px; font-weight: 700; font-size: 13px; cursor: pointer; color: #fff; }
+    .btn-start { background: #2563eb; }
+    .btn-stop { background: #dc2626; }
+    .btn-sim { background: #7c3aed; }
+    .btn-reset { background: #475569; flex: 0.5; }
+    pre { background: #020617; color: #34d399; padding: 8px; border-radius: 6px; font-size: 11px; max-height: 76px; overflow-y: auto; border: 1px solid #1e293b; }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+
+  <div class="panel">
+    <div class="top-bar">
+      <div id="filterLog" class="sub">Ready — Tap Start Live GPS or Simulate</div>
+      <span id="stateBadge" class="badge badge-idle">IDLE</span>
+    </div>
+
+    <div class="grid">
+      <div class="card"><div class="label">Speed</div><div id="speedVal" class="val">0.0 km/h</div></div>
+      <div class="card"><div class="label">Distance</div><div id="distVal" class="val">0 m</div></div>
+      <div class="card"><div class="label">Accuracy</div><div id="accVal" class="val">-- m</div></div>
+      <div class="card"><div class="label">Accepted</div><div id="okVal" class="val">0</div></div>
+      <div class="card"><div class="label">Filtered Noise</div><div id="rejVal" class="val">0</div></div>
+      <div class="card"><div class="label">Batch Queue</div><div id="batchVal" class="val">0 pts</div></div>
+    </div>
+
+    <div class="controls">
+      <button id="liveBtn" class="btn-start" onclick="toggleLiveGPS()">Start Live GPS</button>
+      <button id="simBtn" class="btn-sim" onclick="toggleSimulation()">Simulate Route</button>
+      <button class="btn-reset" onclick="resetTracker()">Reset</button>
+    </div>
+
+    <pre id="jsonBox">{"status": "Waiting for first GPS fix..."}</pre>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    // Optional: set your own HTTPS endpoint to test one-way POST uploads
+    const COMMAND_CENTER_URL = "";
+
+    // Filter & stop-detection thresholds
+    const MAX_ACCURACY_METERS = 50;   // Reject weak/multipath fixes
+    const MAX_REALISTIC_KMH = 150;    // Reject kinematic outlier jumps
+    const JITTER_DEADBAND_M = 3;      // Ignore tiny stationary GPS drift
+    const STOP_DWELL_SECONDS = 6;     // Shortened for quick live demos
+
+    // Initialize OpenStreetMap via Leaflet
+    const map = L.map("map").setView([8.5241, 76.9366], 16);
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 19,
+      attribution: "&copy; OpenStreetMap contributors"
+    }).addTo(map);
+
+    let marker = null;
+    let accuracyCircle = null;
+    let trailLine = L.polyline([], { color: "#38bdf8", weight: 4 }).addTo(map);
+    let outlierLayer = L.layerGroup().addTo(map);
+
+    let watchId = null;
+    let simInterval = null;
+    let lastAccepted = null;
+    let totalDistanceM = 0;
+    let acceptedCount = 0;
+    let rejectedCount = 0;
+    let stationarySince = null;
+    let telemetryBatch = [];
+
+    // Haversine formula: great-circle distance in meters between two coordinates
+    function haversineMeters(lat1, lon1, lat2, lon2) {
+      const R = 6371000;
+      const toRad = (deg) => (deg * Math.PI) / 180;
+      const dLat = toRad(lat2 - lat1);
+      const dLon = toRad(lon2 - lon1);
+      const a =
+        Math.sin(dLat / 2) ** 2 +
+        Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+      return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    }
+
+    function setBadge(state) {
+      const badge = document.getElementById("stateBadge");
+      badge.textContent = state;
+      badge.className = "badge " + (
+        state === "MOVING" ? "badge-moving" :
+        state === "STOPPED" ? "badge-stopped" : "badge-idle"
+      );
+    }
+
+    function logMsg(msg) {
+      document.getElementById("filterLog").textContent = msg;
+    }
+
+    // Core GPS processing pipeline (shared by Live GPS and Simulator)
+    function processFix(lat, lng, accuracy, rawSpeedMps, timestamp) {
+      document.getElementById("accVal").textContent = `${Math.round(accuracy)} m`;
+
+      // 1. Accuracy Gate: drop noisy fixes with huge uncertainty radius
+      if (accuracy > MAX_ACCURACY_METERS) {
+        rejectedCount++;
+        document.getElementById("rejVal").textContent = rejectedCount;
+        L.circleMarker([lat, lng], { radius: 5, color: "#ef4444", fillOpacity: 0.7 })
+          .bindPopup(`Rejected: accuracy ${Math.round(accuracy)}m`)
+          .addTo(outlierLayer);
+        logMsg(`Filtered noise: accuracy ${Math.round(accuracy)}m > ${MAX_ACCURACY_METERS}m`);
+        return;
+      }
+
+      let speedKmh = rawSpeedMps != null && rawSpeedMps >= 0 ? rawSpeedMps * 3.6 : 0;
+      let movedM = 0;
+
+      if (lastAccepted) {
+        movedM = haversineMeters(lastAccepted.lat, lastAccepted.lng, lat, lng);
+        const dtSec = Math.max((timestamp - lastAccepted.ts) / 1000, 0.5);
+        const derivedKmh = (movedM / dtSec) * 3.6;
+
+        // 2. Kinematic Outlier Gate: reject impossible GPS teleportation spikes
+        if (derivedKmh > MAX_REALISTIC_KMH) {
+          rejectedCount++;
+          document.getElementById("rejVal").textContent = rejectedCount;
+          L.circleMarker([lat, lng], { radius: 6, color: "#f97316", fillOpacity: 0.85 })
+            .bindPopup(`Rejected spike: ${Math.round(derivedKmh)} km/h`)
+            .addTo(outlierLayer);
+          logMsg(`Filtered outlier spike: ${Math.round(derivedKmh)} km/h`);
+          return;
+        }
+
+        if (rawSpeedMps == null || rawSpeedMps < 0) {
+          speedKmh = derivedKmh;
+        }
+
+        // 3. Stationary Deadband & Stop Detection
+        if (movedM < JITTER_DEADBAND_M && speedKmh < 2.0) {
+          speedKmh = 0;
+          if (!stationarySince) stationarySince = timestamp;
+          const dwellSec = (timestamp - stationarySince) / 1000;
+          setBadge(dwellSec >= STOP_DWELL_SECONDS ? "STOPPED" : "MOVING");
+          logMsg(`Stationary dwell: ${dwellSec.toFixed(0)}s (ignoring ${movedM.toFixed(1)}m drift)`);
+        } else {
+          stationarySince = null;
+          totalDistanceM += movedM;
+          setBadge("MOVING");
+          logMsg(`Accepted fix (+${movedM.toFixed(1)}m)`);
+        }
+      } else {
+        setBadge("MOVING");
+        logMsg("Initial GPS lock acquired");
+      }
+
+      // 4. Update Map Marker, Accuracy Circle, and Polyline
+      const latLng = [lat, lng];
+      if (!marker) {
+        marker = L.marker(latLng).addTo(map);
+        accuracyCircle = L.circle(latLng, {
+          radius: accuracy,
+          color: "#38bdf8",
+          fillColor: "#38bdf8",
+          fillOpacity: 0.15,
+          weight: 1
+        }).addTo(map);
+        map.setView(latLng, 17);
+      } else {
+        marker.setLatLng(latLng);
+        accuracyCircle.setLatLng(latLng).setRadius(accuracy);
+        map.panTo(latLng, { animate: true });
+      }
+
+      if (!lastAccepted || movedM >= JITTER_DEADBAND_M) {
+        trailLine.addLatLng(latLng);
+        lastAccepted = { lat, lng, ts: timestamp };
+      }
+
+      acceptedCount++;
+
+      // 5. Build One-Way Telemetry Packet & Queue for Batching
+      const packet = {
+        lat: Number(lat.toFixed(6)),
+        lng: Number(lng.toFixed(6)),
+        accuracy_m: Math.round(accuracy),
+        speed_kmh: Number(speedKmh.toFixed(1)),
+        state: document.getElementById("stateBadge").textContent,
+        recorded_at_ms: timestamp
+      };
+      telemetryBatch.push(packet);
+
+      // Update UI stats
+      document.getElementById("speedVal").textContent = `${packet.speed_kmh.toFixed(1)} km/h`;
+      document.getElementById("distVal").textContent =
+        totalDistanceM >= 1000 ? `${(totalDistanceM / 1000).toFixed(2)} km` : `${Math.round(totalDistanceM)} m`;
+      document.getElementById("okVal").textContent = acceptedCount;
+      document.getElementById("batchVal").textContent = `${telemetryBatch.length} pts`;
+      document.getElementById("jsonBox").textContent = JSON.stringify(
+        { batch_size: telemetryBatch.length, latest: packet },
+        null,
+        2
+      );
+
+      // Optional: Flush one-way HTTPS POST every 5 fixes if endpoint is configured
+      if (COMMAND_CENTER_URL && telemetryBatch.length >= 5) {
+        const toSend = telemetryBatch.splice(0, telemetryBatch.length);
+        fetch(COMMAND_CENTER_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ device_id: "demo-phone-01", points: toSend })
+        }).catch(() => {
+          // Store-and-forward fallback: put unsent points back into queue
+          telemetryBatch = toSend.concat(telemetryBatch);
+        });
+      }
+    }
+
+    // Live Smartphone GPS (must be triggered by a user tap on iOS Safari)
+    function toggleLiveGPS() {
+      stopSimulation();
+      const btn = document.getElementById("liveBtn");
+
+      if (watchId !== null) {
+        navigator.geolocation.clearWatch(watchId);
+        watchId = null;
+        btn.textContent = "Start Live GPS";
+        btn.className = "btn-start";
+        setBadge("IDLE");
+        logMsg("Live GPS stopped");
+        return;
+      }
+
+      if (!("geolocation" in navigator)) {
+        alert("Geolocation is not supported in this browser.");
+        return;
+      }
+
+      btn.textContent = "Stop Live GPS";
+      btn.className = "btn-stop";
+      logMsg("Requesting high-accuracy GPS lock...");
+
+      watchId = navigator.geolocation.watchPosition(
+        (pos) => {
+          const c = pos.coords;
+          processFix(c.latitude, c.longitude, c.accuracy, c.speed, pos.timestamp);
+        },
+        (err) => {
+          logMsg(`GPS Error (${err.code}): ${err.message}`);
+          alert(`GPS Error: ${err.message}\n\nMake sure this page is opened over HTTPS and Location Services are enabled for Safari.`);
+        },
+        { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 }
+      );
+    }
+
+    // Indoor Demo Simulator (includes normal road points, 1 bad-accuracy fix, 1 spike, and a stop)
+    const demoPoints = [
+      { lat: 8.52410, lng: 76.93660, acc: 8 },
+      { lat: 8.52445, lng: 76.93680, acc: 9 },
+      { lat: 8.52490, lng: 76.93705, acc: 110 }, // Rejected: poor accuracy (>50m)
+      { lat: 8.52485, lng: 76.93700, acc: 7 },
+      { lat: 8.54000, lng: 76.95000, acc: 10 },  // Rejected: impossible speed jump
+      { lat: 8.52525, lng: 76.93725, acc: 8 },
+      { lat: 8.52555, lng: 76.93755, acc: 6 },
+      { lat: 8.52556, lng: 76.93756, acc: 6 },   // Stationary dwell starts
+      { lat: 8.52555, lng: 76.93755, acc: 7 },
+      { lat: 8.52556, lng: 76.93754, acc: 6 },
+      { lat: 8.52555, lng: 76.93756, acc: 6 },   // Triggers STOPPED badge
+      { lat: 8.52590, lng: 76.93790, acc: 8 }    // Resumes MOVING
+    ];
+
+    function stopSimulation() {
+      if (simInterval) {
+        clearInterval(simInterval);
+        simInterval = null;
+        document.getElementById("simBtn").textContent = "Simulate Route";
+      }
+    }
+
+    function toggleSimulation() {
+      if (watchId !== null) toggleLiveGPS();
+      if (simInterval) {
+        stopSimulation();
+        setBadge("IDLE");
+        logMsg("Simulation paused");
+        return;
+      }
+
+      resetTracker();
+      let idx = 0;
+      document.getElementById("simBtn").textContent = "Stop Sim";
+
+      simInterval = setInterval(() => {
+        if (idx >= demoPoints.length) {
+          stopSimulation();
+          logMsg("Demo route complete");
+          return;
+        }
+        const p = demoPoints[idx++];
+        processFix(p.lat, p.lng, p.acc, null, Date.now());
+      }, 2000);
+    }
+
+    function resetTracker() {
+      stopSimulation();
+      if (watchId !== null) toggleLiveGPS();
+      if (marker) { map.removeLayer(marker); marker = null; }
+      if (accuracyCircle) { map.removeLayer(accuracyCircle); accuracyCircle = null; }
+      trailLine.setLatLngs([]);
+      outlierLayer.clearLayers();
+      lastAccepted = null;
+      totalDistanceM = 0;
+      acceptedCount = 0;
+      rejectedCount = 0;
+      stationarySince = null;
+      telemetryBatch = [];
+      setBadge("IDLE");
+      document.getElementById("speedVal").textContent = "0.0 km/h";
+      document.getElementById("distVal").textContent = "0 m";
+      document.getElementById("accVal").textContent = "-- m";
+      document.getElementById("okVal").textContent = "0";
+      document.getElementById("rejVal").textContent = "0";
+      document.getElementById("batchVal").textContent = "0 pts";
+      document.getElementById("jsonBox").textContent = '{"status": "Tracker reset."}';
+      logMsg("Reset — Ready to demo");
+    }
+  </script>
+</body>
+</html>
